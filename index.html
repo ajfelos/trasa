@@ -61,6 +61,17 @@ nav.tabs button.on{color:var(--accent);border-color:var(--accent);font-weight:60
 .stop .eta{flex:none;text-align:right;font-size:13px;color:var(--muted)}
 .stop .eta b{color:var(--ink);font-size:15px;display:block}
 .stop.match{outline:2px solid var(--warn)}
+.stop{cursor:pointer}
+.stop .side{flex:none;display:flex;flex-direction:column;gap:2px;margin:-4px -4px -4px 0}
+.ib{border:0;background:none;width:34px;height:32px;border-radius:8px;font-size:18px;line-height:1;color:var(--muted);padding:0}
+.ib:hover{background:#eef1f4;color:var(--ink)}
+.handle{cursor:grab;touch-action:none;font-size:20px}
+.stop.dragging{opacity:.9;box-shadow:0 8px 24px rgba(0,0,0,.25);border-color:var(--accent);position:relative;z-index:3;background:#f4f8ff}
+.stop.dragging .handle{cursor:grabbing}
+.pop{position:fixed;z-index:3000;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.2);padding:4px;min-width:220px}
+.pop button{display:block;width:100%;text-align:left;border:0;background:none;padding:10px 12px;border-radius:7px}
+.pop button:hover{background:#eef4ff}
+.pop button.danger{color:var(--bad)}
 .tag{display:inline-block;font-size:11px;border-radius:6px;padding:1px 6px;margin-right:4px;background:#eef1f4;color:#333}
 .tag.first{background:#ddf4ff;color:#0550ae}.tag.last{background:#fff1e5;color:#953800}
 .tag.late{background:#ffebe9;color:var(--bad)}
@@ -223,7 +234,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 11</p>
+    <p class="hint">Verze 12</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -928,7 +939,7 @@ function renderMap() {
     const color = s.status === 'done' ? '#1a7f37' : s.status === 'failed' ? '#cf222e' : '#1f6feb';
     const label = s.status === 'pending' ? String(++n) : (s.status === 'done' ? '✓' : '✗');
     L.marker([s.lat, s.lon], { icon: pinIcon(label, color), zIndexOffset: s.status === 'pending' ? 1000 - n : 0 })
-      .addTo(layer).on('click', () => openStop(s.id)).bindTooltip(s.address);
+      .addTo(layer).on('click', () => openStop(s.id)).bindTooltip(s.address)._sid = s.id;
   });
   if (r.startPlace && r.start.type === 'addr') L.marker([r.startPlace.lat, r.startPlace.lon], { icon: pinIcon('S', '#111') }).addTo(layer).bindTooltip('Start');
   if (r.endPlace && r.end.type === 'addr') L.marker([r.endPlace.lat, r.endPlace.lon], { icon: pinIcon('C', '#111') }).addTo(layer).bindTooltip('Cíl');
@@ -970,22 +981,106 @@ function renderStops() {
     return `<li class="stop ${s.status} ${match ? 'match' : ''}" data-id="${s.id}">
       <div class="num">${num}</div>
       <div class="grow"><div class="addr">${esc(s.address)}</div>${tags ? `<div class="meta">${tags}</div>` : ''}${meta ? `<div class="meta">${meta}</div>` : ''}</div>
-      <div class="eta">${e ? `<b>${fmtTime(e.t)}</b>` : (s.doneAt ? fmtTime(s.doneAt) : '')}
-        ${s.status === 'pending' ? `<div><button class="btn sm" data-up="${idx}" title="Výš">▲</button><button class="btn sm" data-down="${idx}" title="Níž">▼</button></div>` : `<button class="btn sm" data-undo="${s.id}">↺</button>`}</div>
+      <div class="eta">${e ? `<b>${fmtTime(e.t)}</b>` : (s.doneAt ? fmtTime(s.doneAt) : '')}</div>
+      <div class="side">
+        <button class="ib" data-menu="${s.id}" title="Možnosti">⋮</button>
+        ${s.status === 'pending' && !q ? `<button class="ib handle" data-drag title="Přetáhnout">⠿</button>` : ''}
+      </div>
     </li>`;
   }).join('');
 }
-$('#stopList').onclick = async e => {
-  const r = R(), b = e.target.closest('button');
-  if (b?.dataset.up || b?.dataset.down) {
-    const i = +(b.dataset.up ?? b.dataset.down), j = b.dataset.up ? i - 1 : i + 1;
-    if (j < 0 || j >= r.stops.length || r.stops[j].status !== 'pending') return;
-    [r.stops[i], r.stops[j]] = [r.stops[j], r.stops[i]];
-    save(); renderAll(); await rebuild(); return;
-  }
-  if (b?.dataset.undo) { const s = r.stops.find(x => x.id === b.dataset.undo); setStatus(s, 'pending'); return; }
-  const li = e.target.closest('.stop'); if (li) openStop(li.dataset.id);
+/* Kliknutí na zastávku → zvýraznit na mapě; úpravy přes menu ⋮ */
+$('#stopList').onclick = e => {
+  const b = e.target.closest('button');
+  if (b?.dataset.menu) return openStopMenu(b.dataset.menu, b);
+  if (b) return;
+  const li = e.target.closest('.stop'); if (!li) return;
+  const s = R().stops.find(x => x.id === li.dataset.id);
+  if (s) { map.setView([s.lat, s.lon], Math.max(map.getZoom(), 15)); flashMarker(s.id); }
 };
+function flashMarker(id) {
+  layer.eachLayer(m => { if (m._sid === id) { m.openTooltip(); setTimeout(() => m.closeTooltip(), 2500); } });
+}
+/* Menu ⋮ */
+const menuEl = document.createElement('div'); menuEl.className = 'pop'; menuEl.hidden = true; document.body.append(menuEl);
+function openStopMenu(id, btn) {
+  const r = R(), s = r.stops.find(x => x.id === id); if (!s) return;
+  const pend = s.status === 'pending';
+  const items = [
+    ['edit', '✏️ Upravit'],
+    ...(pend ? [['first', '⏫ Přesunout na začátek'], ['up', '🔼 O jednu výš'], ['down', '🔽 O jednu níž'], ['last', '⏬ Přesunout na konec'], ['to', '🔢 Přesunout na pozici…']] : [['undo', '↺ Vrátit mezi čekající']]),
+    ['nav', '🧭 Navigovat sem'], ['map', '📍 Ukázat na mapě'], ['del', '🗑 Smazat']
+  ];
+  menuEl.innerHTML = items.map(([a, t]) => `<button data-a="${a}"${a === 'del' ? ' class="danger"' : ''}>${t}</button>`).join('');
+  menuEl.hidden = false;
+  const rc = btn.getBoundingClientRect(), h = menuEl.offsetHeight, w = menuEl.offsetWidth;
+  menuEl.style.left = Math.max(8, Math.min(rc.right - w, innerWidth - w - 8)) + 'px';
+  menuEl.style.top = (rc.bottom + h + 8 > innerHeight ? Math.max(8, rc.top - h - 4) : rc.bottom + 4) + 'px';
+  menuEl.onclick = async ev => {
+    const a = ev.target.closest('[data-a]')?.dataset.a; if (!a) return;
+    closeMenu();
+    const pendList = r.stops.filter(x => x.status === 'pending'), i = pendList.indexOf(s);
+    const reorder = async to => {
+      to = Math.max(0, Math.min(pendList.length - 1, to)); if (to === i) return;
+      pendList.splice(i, 1); pendList.splice(to, 0, s);
+      r.stops = r.stops.filter(x => x.status !== 'pending').concat(pendList);
+      save(); renderAll(); await rebuild();
+    };
+    if (a === 'edit') openStop(id);
+    if (a === 'first') reorder(0);
+    if (a === 'last') reorder(pendList.length - 1);
+    if (a === 'up') reorder(i - 1);
+    if (a === 'down') reorder(i + 1);
+    if (a === 'to') { const n = prompt(`Na kterou pozici? (1–${pendList.length})`, i + 1); if (n && +n > 0) reorder(+n - 1); }
+    if (a === 'undo') setStatus(s, 'pending');
+    if (a === 'nav') window.open(navUrl(s), '_blank', 'noopener');
+    if (a === 'map') { map.setView([s.lat, s.lon], 17); flashMarker(id); $('#panel').scrollTop = 0; }
+    if (a === 'del' && confirm('Smazat zastávku ' + s.address + '?')) { r.stops = r.stops.filter(x => x !== s); r.optimized = false; r.geometry = null; r.legs = null; save(); renderAll(); }
+  };
+}
+const closeMenu = () => { menuEl.hidden = true; };
+document.addEventListener('pointerdown', e => { if (!menuEl.hidden && !menuEl.contains(e.target) && !e.target.closest('[data-menu]')) closeMenu(); });
+$('#panel').addEventListener('scroll', closeMenu);
+
+/* Přetahování zastávek za úchyt ⠿ (myš i prst) */
+let dragging = null;
+$('#stopList').addEventListener('pointerdown', e => {
+  const h = e.target.closest('[data-drag]'); if (!h) return;
+  e.preventDefault(); closeMenu();
+  const li = h.closest('.stop'), panel = $('#panel');
+  h.setPointerCapture(e.pointerId);
+  li.classList.add('dragging');
+  dragging = { li, h, y: e.clientY, raf: 0 };
+  const scroll = () => {
+    if (!dragging) return;
+    const pr = panel.getBoundingClientRect(), y = dragging.y;
+    if (y < pr.top + 60) panel.scrollTop -= 12; else if (y > pr.bottom - 60) panel.scrollTop += 12;
+    moveTo(y);
+    dragging.raf = requestAnimationFrame(scroll);
+  };
+  dragging.raf = requestAnimationFrame(scroll);
+});
+function moveTo(y) {
+  const { li } = dragging, ul = $('#stopList');
+  const others = [...ul.querySelectorAll('.stop.pending')].filter(x => x !== li);
+  let before = null;
+  for (const o of others) { const rc = o.getBoundingClientRect(); if (y < rc.top + rc.height / 2) { before = o; break; } }
+  if (before) { if (li.nextElementSibling !== before) ul.insertBefore(li, before); }
+  else { const last = others[others.length - 1]; if (last && last.nextElementSibling !== li) last.after(li); }
+}
+$('#stopList').addEventListener('pointermove', e => { if (dragging) dragging.y = e.clientY; });
+const endDrag = async () => {
+  if (!dragging) return;
+  cancelAnimationFrame(dragging.raf); dragging.li.classList.remove('dragging'); dragging = null;
+  const r = R(), ids = [...$('#stopList').querySelectorAll('.stop.pending')].map(x => x.dataset.id);
+  const pend = ids.map(id => r.stops.find(s => s.id === id)).filter(Boolean);
+  const old = r.stops.filter(s => s.status === 'pending').map(s => s.id).join();
+  if (pend.map(s => s.id).join() === old) return renderStops();
+  r.stops = r.stops.filter(s => s.status !== 'pending').concat(pend);
+  save(); renderAll(); await rebuild();
+};
+$('#stopList').addEventListener('pointerup', endDrag);
+$('#stopList').addEventListener('pointercancel', endDrag);
 async function rebuild() { const r = R(); if (!r.optimized && !r.geometry) return; await buildGeometry(r); save(); renderAll(); }
 
 /* Jízda */
@@ -1125,7 +1220,7 @@ R();
   if (m) { save(); setTimeout(() => toast(`Sloučeno ${m} stejných adres – stiskni Optimalizovat`, 5000), 500); }
 }
 renderAll(); fitAll(); watchPos();
-setInterval(() => { if (document.visibilityState === 'visible') { renderStops(); renderDrive(); } }, 60000);
+setInterval(() => { if (document.visibilityState === 'visible' && !dragging && menuEl.hidden) { renderStops(); renderDrive(); } }, 60000);
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>
