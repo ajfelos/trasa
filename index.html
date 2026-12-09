@@ -312,11 +312,23 @@ function placeLabel(p) {
 }
 async function geocode(q, limit = 5) {
   const c = myPos || mapCenter();
-  const u = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit + 5}&lat=${c.lat}&lon=${c.lon}`;
+  const u = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit + 10}&lat=${c.lat}&lon=${c.lon}`;
   const j = await (await fetch(u)).json();
   let f = j.features || [];
   const cc = S.settings.country;
   if (cc) { const inC = f.filter(x => x.properties.countrycode === cc); if (inC.length) f = inC; }
+  // přednost výsledkům, jejichž město/PSČ/číslo domu sedí s tím, co bylo napsáno
+  const nq = ' ' + addrKey(q) + ' ', nqz = q.replace(/\s/g, '');
+  const score = p => {
+    let s = 0;
+    const city = addrKey(p.city || p.town || p.village || ''), dist = addrKey(p.district || p.locality || '');
+    if (city && nq.includes(' ' + city + ' ')) s += 4; else if (dist && nq.includes(' ' + dist + ' ')) s += 3;
+    if (p.postcode && nqz.includes(p.postcode.replace(/\s/g, ''))) s += 3;
+    if (p.housenumber && [p.housenumber.replace(/\s+/, '/'), ...p.housenumber.split(/[\s/]+/)].some(h => nq.includes(' ' + h.toLowerCase() + ' '))) s += 2;
+    if (p.street && nq.includes(' ' + addrKey(p.street) + ' ')) s += 1;
+    return s;
+  };
+  f = f.map((x, i) => ({ x, i, s: score(x.properties) })).sort((a, b) => b.s - a.s || a.i - b.i).map(o => o.x);
   return f.slice(0, limit).map(x => { const l = placeLabel(x.properties); return { lat: x.geometry.coordinates[1], lon: x.geometry.coordinates[0], label: l.full, main: l.main, sub: l.sub }; });
 }
 async function reverse(lat, lon) {
@@ -375,7 +387,36 @@ function addStop(p, extra = {}) {
   r.stops.push(Object.assign({ id: uid(), lat: p.lat, lon: p.lon, address: p.label, name: '', phone: '', pkg: '', count: 1,
     loc: '', note: '', prio: 'normal', from: '', to: '', dur: '', status: 'pending', reason: '', doneAt: null }, extra));
   r.optimized = false; r.geometry = null; r.legs = null;
-  save(); renderAll(); toast('Přidáno: ' + p.label);
+  const m = mergeDuplicates(r);
+  save(); renderAll(); toast(m ? 'Adresa už v trase je – přidáno k ní (' + p.label + ')' : 'Přidáno: ' + p.label);
+}
+/* Sloučení zastávek se stejnou adresou (stejná ulice + číslo) do jedné */
+const addrKey = a => String(a || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s*\([^)]*\)\s*$/, '').replace(/[^a-z0-9/]+/g, ' ').trim();
+function joinUniq(a, b, sep) {
+  const parts = [...String(a || '').split(sep), ...String(b || '').split(sep)].map(s => s.trim()).filter(Boolean);
+  return [...new Set(parts)].join(sep);
+}
+function mergeDuplicates(r) {
+  const seen = new Map(), out = []; let merged = 0;
+  for (const s of r.stops) {
+    const k = s.status === 'pending' ? addrKey(s.address) : null;
+    const t = k && seen.get(k);
+    if (!t) { if (k) seen.set(k, s); out.push(s); continue; }
+    t.count = (+t.count || 1) + (+s.count || 1);
+    t.pkg = joinUniq(t.pkg, s.pkg, ', ');
+    t.name = joinUniq(t.name, s.name, ', ');
+    t.loc = joinUniq(t.loc, s.loc, ', ');
+    t.note = joinUniq(t.note, s.note, ' | ');
+    if (!t.phone) t.phone = s.phone;
+    else if (s.phone && s.phone !== t.phone) t.note = joinUniq(t.note, 'tel. ' + s.phone, ' | ');
+    if (s.prio === 'first' || (s.prio === 'normal' && t.prio === 'last')) t.prio = s.prio;
+    if (s.from && (!t.from || s.from > t.from)) t.from = s.from;
+    if (s.to && (!t.to || s.to < t.to)) t.to = s.to;
+    if (s.dur !== '' && (t.dur === '' || +s.dur > +t.dur)) t.dur = s.dur;
+    merged++;
+  }
+  if (merged) { r.stops = out; r.optimized = false; r.geometry = null; r.legs = null; }
+  return merged;
 }
 attachAutocomplete($('#q'), $('#sugg'), it => { addStop(it); $('#q').value = ''; });
 
@@ -418,8 +459,9 @@ async function bulkAdd(rows, logEl) {
     await sleep(250);
   }
   busy(false);
-  const r = R(); r.optimized = false; r.geometry = null; save(); renderAll();
-  const msg = `Přidáno ${ok} z ${rows.length}.` + (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
+  const r = R(); r.optimized = false; r.geometry = null;
+  const merged = mergeDuplicates(r); save(); renderAll();
+  const msg = `Přidáno ${ok} z ${rows.length}.` + (merged ? ` Sloučeno ${merged} stejných adres.` : '') + (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
   if (logEl) logEl.textContent = msg; toast(msg, 5000);
   return failed;
 }
@@ -599,7 +641,8 @@ async function resolveStart(r) {
   return null;
 }
 async function optimize() {
-  const r = R(); const pend = r.stops.filter(s => s.status === 'pending'), doneS = r.stops.filter(s => s.status !== 'pending');
+  const r0 = R(), merged = mergeDuplicates(r0); if (merged) toast(`Sloučeno ${merged} stejných adres`);
+  const r = r0; const pend = r.stops.filter(s => s.status === 'pending'), doneS = r.stops.filter(s => s.status !== 'pending');
   if (!pend.length) return toast('Nejsou žádné zastávky k optimalizaci');
   busy(true, 'Zjišťuji polohu…');
   let start = await resolveStart(r);
