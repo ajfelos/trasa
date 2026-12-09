@@ -215,7 +215,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 9</p>
+    <p class="hint">Verze 10</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -358,7 +358,7 @@ function placeLabel(p) {
   const sub = [main === city ? '' : city, p.postcode, p.countrycode && p.countrycode !== 'CZ' ? p.countrycode : ''].filter(Boolean).join(', ') + poi;
   return { main, sub, full: [main, sub].filter(Boolean).join(', ') };
 }
-async function geocode(q, limit = 5) {
+async function geocode(q, limit = 5, fallback = false) {
   const c = myPos || mapCenter();
   const u = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit + 10}&lat=${c.lat}&lon=${c.lon}`;
   const j = await (await fetch(u)).json();
@@ -377,7 +377,32 @@ async function geocode(q, limit = 5) {
     return s;
   };
   f = f.map((x, i) => ({ x, i, s: score(x.properties) })).sort((a, b) => b.s - a.s || a.i - b.i).map(o => o.x);
-  return f.slice(0, limit).map(x => { const l = placeLabel(x.properties); return { lat: x.geometry.coordinates[1], lon: x.geometry.coordinates[0], label: l.full, main: l.main, sub: l.sub }; });
+  let res = f.slice(0, limit).map(x => { const l = placeLabel(x.properties); return { lat: x.geometry.coordinates[1], lon: x.geometry.coordinates[0], label: l.full, main: l.main, sub: l.sub, exact: exactNum(q, x.properties.housenumber) }; });
+  // číslo domu nesedí přesně (např. našlo "ev 58" místo č.p. 58) → zkusit i Nominatim
+  if (fallback && queryNums(q).length && !(res[0] && res[0].exact)) {
+    try { const n = await nominatim(q); if (n) res = [n, ...res.filter(r => r.label !== n.label)].slice(0, limit); } catch { }
+  }
+  return res;
+}
+const queryNums = q => (String(q).replace(/\b\d{3}\s?\d{2}\b/g, ' ').match(/\d+(\/\d+)?[a-z]?/gi) || []).map(s => s.toLowerCase());
+function exactNum(q, hn) {
+  if (!hn) return false;
+  const h = String(hn).toLowerCase();
+  if (/^ev/.test(h) && !/\bev\b|\bč\.?\s?ev/i.test(q)) return false;   // evidenční číslo ≠ číslo popisné
+  const parts = [h.replace(/^ev\.?\s*/, '').replace(/\s+/, '/'), ...h.replace(/^ev\.?\s*/, '').split(/[\s/]+/)];
+  return queryNums(q).some(n => parts.includes(n));
+}
+let lastNomi = 0;
+async function nominatim(q) {
+  const wait = lastNomi + 1100 - Date.now(); if (wait > 0) await sleep(wait); lastNomi = Date.now();
+  const cc = S.settings.country ? '&countrycodes=' + S.settings.country.toLowerCase() : '';
+  const j = await (await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=3&accept-language=cs${cc}&q=${encodeURIComponent(q)}`)).json();
+  const hit = j.find(x => x.address && exactNum(q, x.address.house_number));
+  if (!hit) return null;
+  const a = hit.address, city = a.city || a.town || a.village || a.municipality || '';
+  const street = a.road || a.neighbourhood || a.suburb || a.quarter || a.hamlet || a.village || city;
+  const main = street + ' ' + a.house_number, sub = [city, a.postcode].filter(Boolean).join(', ');
+  return { lat: +hit.lat, lon: +hit.lon, label: main + ', ' + sub, main, sub, exact: true };
 }
 async function reverse(lat, lon) {
   try {
@@ -487,7 +512,8 @@ attachAutocomplete($('#q'), $('#sugg'), it => { addStop(it); $('#q').value = '';
 $('#btnBulk').onclick = () => { $('#bulkLog').textContent = ''; $('#dlgBulk').showModal(); };
 $('#bulkGo').onclick = async () => {
   const lines = $('#bulkText').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  await bulkAdd(lines.map(l => { const [a, ...n] = l.split(';'); return { address: a.trim(), note: n.join(';').trim() }; }), $('#bulkLog'));
+  // řádky z emailu bývají "Ulice číslo<TAB>Město" → "Ulice číslo, Město"
+  await bulkAdd(lines.map(l => { const [a, ...n] = l.split(';'); return { address: a.replace(/\t+/g, ', ').replace(/\s+/g, ' ').trim(), note: n.join(';').trim() }; }), $('#bulkLog'));
   $('#bulkText').value = '';
 };
 async function bulkAdd(rows, logEl) {
@@ -497,7 +523,7 @@ async function bulkAdd(rows, logEl) {
     if (excluded().length && isExcludedText(row.address)) { skipped.push(row.address); continue; }
     if (logEl) logEl.textContent = `Hledám ${i + 1}/${rows.length}: ${row.address}`; else busy(true, `Hledám adresy ${i + 1}/${rows.length}…`);
     try {
-      const [g] = await geocode(row.address, 1);
+      const [g] = await geocode(row.address, 1, true);
       if (g && excluded().length && isExcludedText(cityOf(g.label))) skipped.push(row.address);
       else if (g) {
         const { address, ...rest } = row;
