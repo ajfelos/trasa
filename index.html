@@ -129,6 +129,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
       </div>
       <div id="summary" class="summary" hidden></div>
       <button class="btn pri" id="btnOptimize" style="width:100%;margin:4px 0 8px">⚡ Optimalizovat trasu</button>
+      <button class="btn" id="btnMapy" style="width:100%;margin:0 0 8px">🗺 Poslat trasu do Mapy.com</button>
       <ul id="stopList" class="list"></ul>
       <p class="hint">Tip: dlouhým stiskem (nebo pravým klikem) do mapy přidáš zastávku na místě.</p>
     </section>
@@ -213,7 +214,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 4</p>
+    <p class="hint">Verze 5</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -231,6 +232,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
       <option value="addr">Jiná adresa</option>
     </select>
     <div class="search" id="enAddrBox"><input id="enAddr" class="fi" placeholder="Adresa cíle" style="margin-top:6px"><div class="sugg" hidden></div></div>
+    <label class="chk"><input type="checkbox" id="stDefault"> Použít jako výchozí pro nové trasy</label>
     <label class="f">Čas odjezdu</label>
     <input id="stTime" type="time">
     <p class="hint">Prázdný čas = teď.</p>
@@ -244,6 +246,15 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <button class="btn bad" style="width:100%;margin:8px 0" data-clear="all">🗑 Vymazat všechny zastávky</button>
     <button class="btn" style="width:100%;margin:4px 0" data-clear="done">✓ Vymazat jen vyřízené (doručené i nedoručené)</button>
     <p class="hint">Trasa (název, start a cíl) zůstane, smažou se jen adresy. Pak můžeš rovnou zadat nové.</p>
+  </div>
+</dialog>
+
+<dialog id="dlgMapy">
+  <div class="dh"><span>Trasa do Mapy.com</span><button class="x" data-close>×</button></div>
+  <div class="db">
+    <p class="hint">Mapy.com zvládnou v jedné trase max. 17 bodů, proto je trasa rozdělená na části. Každá část začíná tam, kde předchozí skončila.
+      Otevři část a v Mapy.com klikni na <b>Uložit</b> – uloží se do tvých <b>Moje Mapy</b> (musíš být přihlášený).</p>
+    <div id="mapyParts"></div>
   </div>
 </dialog>
 
@@ -270,7 +281,8 @@ const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 function newRoute(name) {
   const d = new Date();
   const r = { id: uid(), name: name || ('Trasa ' + d.toLocaleDateString('cs-CZ')), created: Date.now(),
-    start: { type: 'gps', place: null }, end: { type: 'none', place: null }, startTime: '',
+    start: S.settings.defStart ? JSON.parse(JSON.stringify(S.settings.defStart.start)) : { type: 'gps', place: null },
+    end: S.settings.defStart ? JSON.parse(JSON.stringify(S.settings.defStart.end)) : { type: 'none', place: null }, startTime: '',
     stops: [], optimized: false, geometry: null, legs: null };
   S.routes.unshift(r); S.currentId = r.id; save(); return r;
 }
@@ -564,7 +576,7 @@ $('#btnStart').onclick = () => {
   const r = R(); stPick = r.start.place; enPick = r.end.place;
   $('#stType').value = r.start.type; $('#enType').value = r.end.type;
   $('#stAddr').value = r.start.place?.label || ''; $('#enAddr').value = r.end.place?.label || '';
-  $('#stTime').value = r.startTime || ''; syncStartUI(); $('#dlgStart').showModal();
+  $('#stTime').value = r.startTime || ''; $('#stDefault').checked = !S.settings.defStart; syncStartUI(); $('#dlgStart').showModal();
 };
 $('#stSave').onclick = () => {
   const r = R();
@@ -572,8 +584,32 @@ $('#stSave').onclick = () => {
   if ($('#enType').value === 'addr' && !enPick) return toast('Vyber adresu cíle ze seznamu');
   r.start = { type: $('#stType').value, place: $('#stType').value === 'addr' ? stPick : null };
   r.end = { type: $('#enType').value, place: $('#enType').value === 'addr' ? enPick : null };
-  r.startTime = $('#stTime').value; r.optimized = false; r.geometry = null;
+  r.startTime = $('#stTime').value; r.optimized = false; r.geometry = null; r.startPlace = null; r.endPlace = null;
+  if ($('#stDefault').checked) S.settings.defStart = { start: r.start, end: r.end };
   save(); $('#dlgStart').close(); renderAll();
+};
+
+/* Export do Mapy.com (max 17 bodů na odkaz → navazující části) */
+$('#btnMapy').onclick = async () => {
+  const r = R(), pend = r.stops.filter(s => s.status === 'pending');
+  if (!pend.length) return toast('Nejsou žádné zastávky');
+  if (!r.optimized && !confirm('Trasa není optimalizovaná. Poslat v aktuálním pořadí?')) return;
+  let start = r.start.type === 'addr' ? r.start.place : (r.startPlace || await getPosOnce());
+  let end = r.end.type === 'start' ? start : r.end.type === 'addr' ? r.end.place : null;
+  const pts = [...(start ? [{ lat: start.lat, lon: start.lon, n: 'Start' }] : []),
+    ...pend.map((s, i) => ({ lat: s.lat, lon: s.lon, n: (i + 1) + '. ' + s.address })),
+    ...(end ? [{ lat: end.lat, lon: end.lon, n: 'Cíl' }] : [])];
+  if (pts.length < 2) return toast('Na trasu jsou potřeba aspoň 2 body');
+  const ll = p => p.lon.toFixed(6) + ',' + p.lat.toFixed(6), parts = [];
+  for (let i = 0; i < pts.length - 1; i += 16) parts.push(pts.slice(i, i + 17));
+  $('#mapyParts').innerHTML = parts.map((p, k) => {
+    const mid = p.slice(1, -1);
+    const url = `https://mapy.com/fnc/v1/route?mapset=traffic&start=${ll(p[0])}&end=${ll(p[p.length - 1])}` +
+      (mid.length ? `&waypoints=${mid.map(ll).join(';')}` : '') + '&routeType=car_fast_traffic';
+    return `<a class="btn pri" style="display:block;margin:8px 0;text-decoration:none" href="${url}" target="_blank" rel="noopener">
+      Část ${k + 1} z ${parts.length}<br><small style="opacity:.85">${esc(p[0].n)} → ${esc(p[p.length - 1].n)}</small></a>`;
+  }).join('');
+  $('#dlgMapy').showModal();
 };
 
 /* =================== Směrování (OSRM) =================== */
