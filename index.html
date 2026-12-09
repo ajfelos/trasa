@@ -213,6 +213,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
+    <p class="hint">Verze 4</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -916,7 +917,12 @@ document.querySelectorAll('nav.tabs button').forEach(b => b.onclick = () => swit
 function renderAll() { renderStops(); renderMap(); renderDrive(); renderRoutes(); }
 
 /* Start */
-R(); renderAll(); fitAll(); watchPos();
+R();
+{ // starší trasy: sloučit duplicity hned při otevření
+  let m = 0; S.routes.forEach(r => m += mergeDuplicates(r));
+  if (m) { save(); setTimeout(() => toast(`Sloučeno ${m} stejných adres – stiskni Optimalizovat`, 5000), 500); }
+}
+renderAll(); fitAll(); watchPos();
 setInterval(() => { if (document.visibilityState === 'visible') { renderStops(); renderDrive(); } }, 60000);
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
