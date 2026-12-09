@@ -1,5 +1,5 @@
-// Jednoduchý service worker: appka funguje i bez signálu (mapa/trasy potřebují síť).
-const C = 'trasa-v2';
+﻿// JednoduchĂ˝ service worker: appka funguje i bez signĂˇlu (mapa/trasy potĹ™ebujĂ­ sĂ­ĹĄ).
+const C = 'trasa-v3';
 const SHELL = ['./', 'index.html', 'manifest.json', 'icon.svg',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(C).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
@@ -8,7 +8,7 @@ self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
   const shell = u.origin === location.origin || u.hostname === 'unpkg.com';
   const tile = u.hostname.endsWith('tile.openstreetmap.org');
-  if (!shell && !tile) return; // API dotazy vždy živě
+  if (!shell && !tile) return; // API dotazy vĹľdy ĹľivÄ›
   e.respondWith(fetch(e.request).then(r => {
     if (r.ok) { const cl = r.clone(); caches.open(C).then(c => c.put(e.request, cl)); }
     return r;

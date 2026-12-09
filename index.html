@@ -15,6 +15,7 @@
   --accent:#1f6feb; --ok:#1a7f37; --bad:#cf222e; --warn:#bf8700;
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg);font-size:15px}
 button{font:inherit;cursor:pointer}
 input,select,textarea{font:inherit}
@@ -120,6 +121,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
         <button class="btn sm" id="btnImport">📄 Import CSV</button>
         <button class="btn sm" id="btnFind">🔍 Najít balík</button>
         <button class="btn sm" id="btnStart">🏁 Start / cíl</button>
+        <button class="btn sm" id="btnClear">🗑 Vymazat</button>
         <input type="file" id="fileCsv" accept=".csv,.txt,text/csv" hidden>
       </div>
       <div id="findBox" class="search" hidden style="margin-bottom:8px">
@@ -233,6 +235,15 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <p class="hint">Prázdný čas = teď.</p>
   </div>
   <div class="df"><button class="btn pri" id="stSave">Uložit</button></div>
+</dialog>
+
+<dialog id="dlgClear">
+  <div class="dh"><span>Vymazat zastávky</span><button class="x" data-close>×</button></div>
+  <div class="db">
+    <button class="btn bad" style="width:100%;margin:8px 0" data-clear="all">🗑 Vymazat všechny zastávky</button>
+    <button class="btn" style="width:100%;margin:4px 0" data-clear="done">✓ Vymazat jen vyřízené (doručené i nedoručené)</button>
+    <p class="hint">Trasa (název, start a cíl) zůstane, smažou se jen adresy. Pak můžeš rovnou zadat nové.</p>
+  </div>
 </dialog>
 
 <dialog id="dlgFail">
@@ -503,6 +514,18 @@ function parseCsv(t) {
   row.push(cur.trim()); if (row.some(Boolean)) out.push(row);
   return out;
 }
+
+/* Hromadné mazání */
+$('#btnClear').onclick = () => { if (!R().stops.length) return toast('Trasa je prázdná'); $('#dlgClear').showModal(); };
+$('#dlgClear').addEventListener('click', e => {
+  const b = e.target.closest('[data-clear]'); if (!b) return;
+  const r = R(), all = b.dataset.clear === 'all', before = r.stops.length;
+  r.stops = all ? [] : r.stops.filter(s => s.status === 'pending');
+  const n = before - r.stops.length;
+  if (all || n) { r.optimized = false; r.geometry = null; r.legs = null; r.startPlace = null; r.endPlace = null; }
+  save(); $('#dlgClear').close(); renderAll();
+  toast(n ? `Smazáno ${n} zastávek` : 'Nebylo co mazat');
+});
 
 /* Hledání balíku */
 $('#btnFind').onclick = () => { const b = $('#findBox'); b.hidden = !b.hidden; if (!b.hidden) $('#findQ').focus(); else { $('#findQ').value = ''; renderStops(); } };
