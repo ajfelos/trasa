@@ -214,7 +214,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 7</p>
+    <p class="hint">Verze 8</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -257,6 +257,8 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <div id="mapyParts"></div>
     <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
     <p class="hint"><b>Pro tvůj skript</b> (zadává adresy do Mapy.com po jedné, takže tam budou názvy ulic): seznam v optimalizovaném pořadí, jedna adresa na řádek ve tvaru <code>Ulice číslo; Město</code>, první je start.</p>
+    <button class="btn ok" id="scriptRun" style="width:100%;margin-bottom:8px">▶ Zadat do Mapy.com skriptem (PC)</button>
+    <p class="hint" style="margin-top:0">Funguje jen na PC, kde jsi jednou spustil <code>Nainstalovat_tlacitko_Trasa.bat</code>. Prohlížeč se poprvé zeptá, jestli odkaz otevřít – povol a zaškrtni „vždy“.</p>
     <div class="grid2">
       <button class="btn" id="scriptCopy">📋 Zkopírovat</button>
       <button class="btn" id="scriptDl">⬇ Stáhnout .txt</button>
@@ -618,6 +620,9 @@ $('#btnMapy').onclick = async () => {
       ${parts.length > 1 ? `Část ${k + 1} z ${parts.length}` : 'Otevřít trasu v Mapy.com'} (${n} bodů)<br><small style="opacity:.85">${esc(p[0].n)} → ${esc(p[n - 1].n)}</small></a>`;
   }).join('');
   $('#scriptText').value = pts.filter(p => p.addr).map(p => scriptLine(p.addr)).join('\r\n');
+  // pro tlačítko ▶: start zvlášť (bez něj skript použije výchozí Přestanov 5), cíl na zpáteční cestě vynechat
+  const sp = pts.filter(p => p.addr && !(p.n === 'Cíl' && r.end.type === 'start'));
+  window._scriptPayload = ['#TRASA', ...sp.map(p => (p.n === 'Start' ? 'START: ' : '') + scriptLine(p.addr))].join('\r\n');
   $('#dlgMapy').showModal();
 };
 /* "Chomutovská 1993, Kadaň, 432 01 (One Box)" → "Chomutovská 1993; Kadaň" */
@@ -626,6 +631,12 @@ function scriptLine(label) {
     .filter(s => !/^\d{3}\s?\d{2}$/.test(s) && !/^(CZ|SK|Česko|Czechia)$/i.test(s));
   return parts.length > 1 ? parts[0] + '; ' + parts[parts.length - 1] : parts[0] || '';
 }
+$('#scriptRun').onclick = async () => {
+  try { await navigator.clipboard.writeText(window._scriptPayload || ''); }
+  catch { return toast('Nepodařilo se zkopírovat do schránky'); }
+  toast('Spouštím skript na PC…', 4000);
+  location.href = 'trasamapy:go';
+};
 $('#scriptCopy').onclick = async () => {
   try { await navigator.clipboard.writeText($('#scriptText').value); toast('Zkopírováno – vlož do souboru pro skript'); }
   catch { $('#scriptText').select(); document.execCommand('copy'); toast('Zkopírováno'); }
