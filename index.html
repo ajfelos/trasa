@@ -122,6 +122,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
         <button class="btn sm" id="btnFind">🔍 Najít balík</button>
         <button class="btn sm" id="btnStart">🏁 Start / cíl</button>
         <button class="btn sm" id="btnClear">🗑 Vymazat</button>
+        <button class="btn sm" id="btnCities">🏙 Města</button>
         <input type="file" id="fileCsv" accept=".csv,.txt,text/csv" hidden>
       </div>
       <div id="findBox" class="search" hidden style="margin-bottom:8px">
@@ -214,7 +215,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 8</p>
+    <p class="hint">Verze 9</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -264,6 +265,20 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
       <button class="btn" id="scriptDl">⬇ Stáhnout .txt</button>
     </div>
     <textarea id="scriptText" class="fi" rows="6" readonly style="margin-top:8px;font-size:13px"></textarea>
+  </div>
+</dialog>
+
+<dialog id="dlgCities">
+  <div class="dh"><span>Města v trase</span><button class="x" data-close>×</button></div>
+  <div class="db">
+    <p class="hint">Odškrtni města, která chceš z trasy vynechat (třeba Kadaň).</p>
+    <div id="cityList"></div>
+    <label class="chk"><input type="checkbox" id="cityRemember"> Odškrtnutá města vynechávat i při dalším vkládání adres</label>
+    <div id="cityAlways" class="hint"></div>
+  </div>
+  <div class="df">
+    <button class="btn" data-close>Zrušit</button>
+    <button class="btn pri" id="cityApply">Použít</button>
   </div>
 </dialog>
 
@@ -476,13 +491,15 @@ $('#bulkGo').onclick = async () => {
   $('#bulkText').value = '';
 };
 async function bulkAdd(rows, logEl) {
-  const failed = []; let ok = 0;
+  const failed = [], skipped = []; let ok = 0;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+    if (excluded().length && isExcludedText(row.address)) { skipped.push(row.address); continue; }
     if (logEl) logEl.textContent = `Hledám ${i + 1}/${rows.length}: ${row.address}`; else busy(true, `Hledám adresy ${i + 1}/${rows.length}…`);
     try {
       const [g] = await geocode(row.address, 1);
-      if (g) {
+      if (g && excluded().length && isExcludedText(cityOf(g.label))) skipped.push(row.address);
+      else if (g) {
         const { address, ...rest } = row;
         R().stops.push(Object.assign({ id: uid(), lat: g.lat, lon: g.lon, address: g.label, name: '', phone: '', pkg: '', count: 1, loc: '',
           note: '', prio: 'normal', from: '', to: '', dur: '', status: 'pending', reason: '', doneAt: null, original: address }, rest));
@@ -494,7 +511,8 @@ async function bulkAdd(rows, logEl) {
   busy(false);
   const r = R(); r.optimized = false; r.geometry = null;
   const merged = mergeDuplicates(r); save(); renderAll();
-  const msg = `Přidáno ${ok} z ${rows.length}.` + (merged ? ` Sloučeno ${merged} stejných adres.` : '') + (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
+  const msg = `Přidáno ${ok} z ${rows.length}.` + (merged ? ` Sloučeno ${merged} stejných adres.` : '') +
+    (skipped.length ? ` Vynecháno ${skipped.length} (${excluded().join(', ')}).` : '') + (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
   if (logEl) logEl.textContent = msg; toast(msg, 5000);
   return failed;
 }
@@ -548,6 +566,32 @@ $('#dlgClear').addEventListener('click', e => {
   save(); $('#dlgClear').close(); renderAll();
   toast(n ? `Smazáno ${n} zastávek` : 'Nebylo co mazat');
 });
+
+/* Města – vynechání (např. Kadaň) */
+const cityOf = label => { const l = scriptLine(label); return l.includes('; ') ? l.split('; ').pop() : ''; };
+const excluded = () => S.settings.skipCities || [];
+const isExcludedText = t => { const k = ' ' + addrKey(t) + ' '; return excluded().some(c => k.includes(' ' + addrKey(c) + ' ')); };
+$('#btnCities').onclick = () => {
+  const counts = {};
+  R().stops.filter(s => s.status === 'pending').forEach(s => { const c = cityOf(s.address) || '(neznámé)'; counts[c] = (counts[c] || 0) + 1; });
+  const names = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+  $('#cityList').innerHTML = names.length ? names.map(c => `<label class="chk"><input type="checkbox" checked data-city="${esc(c)}"> <b>${esc(c)}</b> <span class="hint">(${counts[c]} adres)</span></label>`).join('')
+    : '<p class="empty">Žádné čekající zastávky</p>';
+  $('#cityRemember').checked = false;
+  $('#cityAlways').innerHTML = excluded().length ? `Vždy vynechávám: <b>${excluded().map(esc).join(', ')}</b> <button class="btn sm" id="cityReset">zrušit</button>` : '';
+  $('#dlgCities').showModal();
+};
+$('#cityAlways').onclick = e => { if (e.target.id === 'cityReset') { S.settings.skipCities = []; save(); $('#cityAlways').innerHTML = ''; toast('Města se už nevynechávají'); } };
+$('#cityApply').onclick = () => {
+  const off = [...document.querySelectorAll('#cityList input[data-city]')].filter(i => !i.checked).map(i => i.dataset.city);
+  const r = R(), before = r.stops.length;
+  r.stops = r.stops.filter(s => s.status !== 'pending' || !off.includes(cityOf(s.address) || '(neznámé)'));
+  const n = before - r.stops.length;
+  if (n) { r.optimized = false; r.geometry = null; r.legs = null; }
+  if ($('#cityRemember').checked && off.length) S.settings.skipCities = [...new Set([...excluded(), ...off.filter(c => c !== '(neznámé)')])];
+  save(); $('#dlgCities').close(); renderAll();
+  toast(n ? `Vynecháno ${n} adres (${off.join(', ')})` : 'Nic se nevynechalo');
+};
 
 /* Hledání balíku */
 $('#btnFind').onclick = () => { const b = $('#findBox'); b.hidden = !b.hidden; if (!b.hidden) $('#findQ').focus(); else { $('#findQ').value = ''; renderStops(); } };
