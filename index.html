@@ -214,7 +214,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 6</p>
+    <p class="hint">Verze 7</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -255,6 +255,13 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <p class="hint">Otevře se Mapy.com se všemi body v optimalizovaném pořadí. Klikni tam na <b>Uložit</b> – trasa se uloží do tvých <b>Moje Mapy</b> (musíš být přihlášený).
       Body se v Mapy.com ukážou jako souřadnice, ale leží přesně na adresách. Pořadí a adresy najdeš tady v seznamu zastávek.</p>
     <div id="mapyParts"></div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+    <p class="hint"><b>Pro tvůj skript</b> (zadává adresy do Mapy.com po jedné, takže tam budou názvy ulic): seznam v optimalizovaném pořadí, jedna adresa na řádek ve tvaru <code>Ulice číslo; Město</code>, první je start.</p>
+    <div class="grid2">
+      <button class="btn" id="scriptCopy">📋 Zkopírovat</button>
+      <button class="btn" id="scriptDl">⬇ Stáhnout .txt</button>
+    </div>
+    <textarea id="scriptText" class="fi" rows="6" readonly style="margin-top:8px;font-size:13px"></textarea>
   </div>
 </dialog>
 
@@ -596,9 +603,10 @@ $('#btnMapy').onclick = async () => {
   if (!r.optimized && !confirm('Trasa není optimalizovaná. Poslat v aktuálním pořadí?')) return;
   let start = r.start.type === 'addr' ? r.start.place : (r.startPlace || await getPosOnce());
   let end = r.end.type === 'start' ? start : r.end.type === 'addr' ? r.end.place : null;
-  const pts = [...(start ? [{ lat: start.lat, lon: start.lon, n: 'Start' }] : []),
-    ...pend.map((s, i) => ({ lat: s.lat, lon: s.lon, n: (i + 1) + '. ' + s.address })),
-    ...(end ? [{ lat: end.lat, lon: end.lon, n: 'Cíl' }] : [])];
+  const real = p => p && p.label && p.label !== 'Moje poloha' ? p.label : null;
+  const pts = [...(start ? [{ lat: start.lat, lon: start.lon, n: 'Start', addr: real(start) }] : []),
+    ...pend.map((s, i) => ({ lat: s.lat, lon: s.lon, n: (i + 1) + '. ' + s.address, addr: s.address })),
+    ...(end ? [{ lat: end.lat, lon: end.lon, n: 'Cíl', addr: real(end) }] : [])];
   if (pts.length < 2) return toast('Na trasu jsou potřeba aspoň 2 body');
   const parts = [], MAX = 50;
   for (let i = 0; i < pts.length - 1; i += MAX - 1) parts.push(pts.slice(i, i + MAX));
@@ -609,8 +617,20 @@ $('#btnMapy').onclick = async () => {
     return `<a class="btn pri" style="display:block;margin:8px 0;text-decoration:none" href="${url}" target="_blank" rel="noopener">
       ${parts.length > 1 ? `Část ${k + 1} z ${parts.length}` : 'Otevřít trasu v Mapy.com'} (${n} bodů)<br><small style="opacity:.85">${esc(p[0].n)} → ${esc(p[n - 1].n)}</small></a>`;
   }).join('');
+  $('#scriptText').value = pts.filter(p => p.addr).map(p => scriptLine(p.addr)).join('\r\n');
   $('#dlgMapy').showModal();
 };
+/* "Chomutovská 1993, Kadaň, 432 01 (One Box)" → "Chomutovská 1993; Kadaň" */
+function scriptLine(label) {
+  const parts = String(label).replace(/\s*\([^)]*\)\s*$/, '').split(',').map(s => s.trim()).filter(Boolean)
+    .filter(s => !/^\d{3}\s?\d{2}$/.test(s) && !/^(CZ|SK|Česko|Czechia)$/i.test(s));
+  return parts.length > 1 ? parts[0] + '; ' + parts[parts.length - 1] : parts[0] || '';
+}
+$('#scriptCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('#scriptText').value); toast('Zkopírováno – vlož do souboru pro skript'); }
+  catch { $('#scriptText').select(); document.execCommand('copy'); toast('Zkopírováno'); }
+};
+$('#scriptDl').onclick = () => download('trasa-' + new Date().toISOString().slice(0, 10) + '.txt', $('#scriptText').value + '\r\n', 'text/plain;charset=utf-8');
 /* Kódování souřadnic do odkazu Mapy.com (parametr rc) */
 function mapyCoords(pts) {
   const A = '0ABCD2EFGH4IJKLMN6OPQRST8UVWXYZ-1abcd3efgh5ijklmn7opqrst9uvwxyz.';
