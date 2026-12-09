@@ -212,10 +212,18 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <select id="setCountry">
       <option value="CZ">Česko</option><option value="SK">Slovensko</option><option value="">Celý svět</option>
     </select>
+    <label class="f">Můj rajón – moje ulice, jedna na řádek: <code>Ulice | Město</code></label>
+    <textarea id="setZone" rows="5" class="fi" placeholder="Pražská | Klášterec nad Ohří&#10;Nová Víska | Kadaň"></textarea>
+    <div class="row" style="margin-top:6px">
+      <button class="btn sm" id="zoneFile">📄 Načíst ze souboru (poradi_ulic.txt)</button>
+      <span class="hint grow" id="zoneCount"></span>
+      <input type="file" id="zoneInput" accept=".txt,text/plain" hidden>
+    </div>
+    <label class="chk"><input type="checkbox" id="setZoneOn"> Přidávat jen adresy z mého rajónu (ostatní vynechat)</label>
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 10</p>
+    <p class="hint">Verze 11</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -516,15 +524,18 @@ $('#bulkGo').onclick = async () => {
   await bulkAdd(lines.map(l => { const [a, ...n] = l.split(';'); return { address: a.replace(/\t+/g, ', ').replace(/\s+/g, ' ').trim(), note: n.join(';').trim() }; }), $('#bulkLog'));
   $('#bulkText').value = '';
 };
-async function bulkAdd(rows, logEl) {
-  const failed = [], skipped = []; let ok = 0;
+async function bulkAdd(rows, logEl, force = false) {
+  const failed = [], skipped = [], foreign = []; let ok = 0;
+  const zoneOn = !force && S.settings.zoneOn && zoneList().length;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    if (excluded().length && isExcludedText(row.address)) { skipped.push(row.address); continue; }
+    if (!force && excluded().length && isExcludedText(row.address)) { skipped.push(row.address); continue; }
+    const rawMine = zoneOn && isMine(row.address);
     if (logEl) logEl.textContent = `Hledám ${i + 1}/${rows.length}: ${row.address}`; else busy(true, `Hledám adresy ${i + 1}/${rows.length}…`);
     try {
       const [g] = await geocode(row.address, 1, true);
-      if (g && excluded().length && isExcludedText(cityOf(g.label))) skipped.push(row.address);
+      if (g && !force && excluded().length && isExcludedText(cityOf(g.label))) skipped.push(row.address);
+      else if (g && zoneOn && !rawMine && !isMine(g.label.replace(/\s*\([^)]*\)$/, ''))) foreign.push(row);
       else if (g) {
         const { address, ...rest } = row;
         R().stops.push(Object.assign({ id: uid(), lat: g.lat, lon: g.lon, address: g.label, name: '', phone: '', pkg: '', count: 1, loc: '',
@@ -538,8 +549,19 @@ async function bulkAdd(rows, logEl) {
   const r = R(); r.optimized = false; r.geometry = null;
   const merged = mergeDuplicates(r); save(); renderAll();
   const msg = `Přidáno ${ok} z ${rows.length}.` + (merged ? ` Sloučeno ${merged} stejných adres.` : '') +
-    (skipped.length ? ` Vynecháno ${skipped.length} (${excluded().join(', ')}).` : '') + (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
-  if (logEl) logEl.textContent = msg; toast(msg, 5000);
+    (skipped.length ? ` Vynecháno ${skipped.length} (${excluded().join(', ')}).` : '') +
+    (foreign.length ? ` Mimo můj rajón ${foreign.length}: ${foreign.map(r => r.address).join(' | ')}.` : '') +
+    (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
+  toast(msg, 6000);
+  if (logEl) {
+    logEl.textContent = msg;
+    if (foreign.length) {
+      const b = document.createElement('button'); b.className = 'btn sm'; b.style.marginTop = '6px';
+      b.textContent = `➕ Přidat i těch ${foreign.length} mimo rajón`;
+      b.onclick = () => bulkAdd(foreign, logEl, true);
+      logEl.append(document.createElement('br'), b);
+    }
+  }
   return failed;
 }
 
@@ -592,6 +614,25 @@ $('#dlgClear').addEventListener('click', e => {
   save(); $('#dlgClear').close(); renderAll();
   toast(n ? `Smazáno ${n} zastávek` : 'Nebylo co mazat');
 });
+
+/* Můj rajón – seznam mých ulic "Ulice | Město" */
+const zNorm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\./g, ' ').replace(/[^a-z0-9?\/\s-]+/g, ' ').replace(/\s+/g, ' ').trim();
+const zStreet = s => { let t = zNorm(s).replace(/-/g, ' '), p; do { p = t; t = t.replace(/\s*(ev\s*c?\s*)?\d+\s*[a-z]?(\s*\/\s*\d+\s*[a-z]?)?\s*$/, '').replace(/\s+(ev|ev c|c ev|c p|cp)$/, '').trim(); } while (t !== p); return t; };
+const zCity = s => (zNorm(s).replace(/^[-\s]+/, '').split(/[\s-]+/)[0] || '');
+const zEq = (a, b) => a.length === b.length && [...a].every((c, i) => c === b[i] || c === '?' || b[i] === '?');
+function parseZone(t) {
+  return String(t || '').split(/\r?\n/).map(l => l.split(/\s*[|;\t]\s*/)).filter(p => p.length >= 2 && zStreet(p[0]))
+    .map(p => ({ st: zStreet(p[0]), ct: zCity(p[p.length - 1]) }));
+}
+let zoneCache = { src: null, list: [] };
+const zoneList = () => { if (zoneCache.src !== S.settings.zone) zoneCache = { src: S.settings.zone, list: parseZone(S.settings.zone) }; return zoneCache.list; };
+function isMine(text) {   // text: "Ulice číslo, Město" (i se záložkou/čárkami)
+  const parts = String(text).replace(/\t+/g, ',').split(',').map(s => s.trim()).filter(s => s && !/^\d{3}\s?\d{2}$/.test(s));
+  if (parts.length < 2) return false;
+  const ct = zCity(parts[parts.length - 1].replace(/\s*\([^)]*\)$/, ''));
+  const st = zStreet(parts.slice(0, -1).join(' '));
+  return zoneList().some(z => zEq(z.st, st) && zEq(z.ct, ct));
+}
 
 /* Města – vynechání (např. Kadaň) */
 const cityOf = label => { const l = scriptLine(label); return l.includes('; ') ? l.split('; ').pop() : ''; };
@@ -1055,8 +1096,16 @@ $('#fileJson').onchange = async e => {
 };
 
 /* Nastavení */
-$('#btnSettings').onclick = () => { $('#setNav').value = S.settings.nav; $('#setDur').value = S.settings.dur; $('#setCountry').value = S.settings.country; $('#setSms').value = S.settings.sms; $('#dlgSettings').showModal(); };
-$('#setSave').onclick = () => { Object.assign(S.settings, { nav: $('#setNav').value, dur: +$('#setDur').value || 0, country: $('#setCountry').value, sms: $('#setSms').value }); R().optimized = false; save(); $('#dlgSettings').close(); renderAll(); };
+const zoneCountTxt = t => { const n = parseZone(t).length; $('#zoneCount').textContent = n ? n + ' ulic' : ''; };
+$('#setZone').oninput = () => zoneCountTxt($('#setZone').value);
+$('#zoneFile').onclick = () => $('#zoneInput').click();
+$('#zoneInput').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return; e.target.value = '';
+  let t = await f.text(); if (t.includes('�')) t = new TextDecoder('windows-1250').decode(await f.arrayBuffer());
+  $('#setZone').value = t.trim(); zoneCountTxt(t); $('#setZoneOn').checked = true; toast('Načteno – nezapomeň Uložit');
+};
+$('#btnSettings').onclick = () => { $('#setZone').value = S.settings.zone || ''; $('#setZoneOn').checked = !!S.settings.zoneOn; zoneCountTxt($('#setZone').value); $('#setNav').value = S.settings.nav; $('#setDur').value = S.settings.dur; $('#setCountry').value = S.settings.country; $('#setSms').value = S.settings.sms; $('#dlgSettings').showModal(); };
+$('#setSave').onclick = () => { Object.assign(S.settings, { zone: $('#setZone').value.trim(), zoneOn: $('#setZoneOn').checked && !!parseZone($('#setZone').value).length, nav: $('#setNav').value, dur: +$('#setDur').value || 0, country: $('#setCountry').value, sms: $('#setSms').value }); R().optimized = false; save(); $('#dlgSettings').close(); renderAll(); };
 
 /* Záložky */
 function switchTab(t) {
