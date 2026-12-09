@@ -214,7 +214,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 5</p>
+    <p class="hint">Verze 6</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -252,8 +252,8 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
 <dialog id="dlgMapy">
   <div class="dh"><span>Trasa do Mapy.com</span><button class="x" data-close>×</button></div>
   <div class="db">
-    <p class="hint">Mapy.com zvládnou v jedné trase max. 17 bodů, proto je trasa rozdělená na části. Každá část začíná tam, kde předchozí skončila.
-      Otevři část a v Mapy.com klikni na <b>Uložit</b> – uloží se do tvých <b>Moje Mapy</b> (musíš být přihlášený).</p>
+    <p class="hint">Otevře se Mapy.com se všemi body v optimalizovaném pořadí. Klikni tam na <b>Uložit</b> – trasa se uloží do tvých <b>Moje Mapy</b> (musíš být přihlášený).
+      Body se v Mapy.com ukážou jako souřadnice, ale leží přesně na adresách. Pořadí a adresy najdeš tady v seznamu zastávek.</p>
     <div id="mapyParts"></div>
   </div>
 </dialog>
@@ -600,17 +600,33 @@ $('#btnMapy').onclick = async () => {
     ...pend.map((s, i) => ({ lat: s.lat, lon: s.lon, n: (i + 1) + '. ' + s.address })),
     ...(end ? [{ lat: end.lat, lon: end.lon, n: 'Cíl' }] : [])];
   if (pts.length < 2) return toast('Na trasu jsou potřeba aspoň 2 body');
-  const ll = p => p.lon.toFixed(6) + ',' + p.lat.toFixed(6), parts = [];
-  for (let i = 0; i < pts.length - 1; i += 16) parts.push(pts.slice(i, i + 17));
+  const parts = [], MAX = 50;
+  for (let i = 0; i < pts.length - 1; i += MAX - 1) parts.push(pts.slice(i, i + MAX));
   $('#mapyParts').innerHTML = parts.map((p, k) => {
-    const mid = p.slice(1, -1);
-    const url = `https://mapy.com/fnc/v1/route?mapset=traffic&start=${ll(p[0])}&end=${ll(p[p.length - 1])}` +
-      (mid.length ? `&waypoints=${mid.map(ll).join(';')}` : '') + '&routeType=car_fast_traffic';
+    const n = p.length, c = p[Math.floor(n / 2)];
+    const url = 'https://mapy.com/cs/dopravni?planovani-trasy&rc=' + mapyCoords(p) + '&rs=coor'.repeat(n) + '&ri='.repeat(n) +
+      '&mrp=%7B%22c%22%3A111%7D' + `&x=${c.lon.toFixed(5)}&y=${c.lat.toFixed(5)}&z=12`;
     return `<a class="btn pri" style="display:block;margin:8px 0;text-decoration:none" href="${url}" target="_blank" rel="noopener">
-      Část ${k + 1} z ${parts.length}<br><small style="opacity:.85">${esc(p[0].n)} → ${esc(p[p.length - 1].n)}</small></a>`;
+      ${parts.length > 1 ? `Část ${k + 1} z ${parts.length}` : 'Otevřít trasu v Mapy.com'} (${n} bodů)<br><small style="opacity:.85">${esc(p[0].n)} → ${esc(p[n - 1].n)}</small></a>`;
   }).join('');
   $('#dlgMapy').showModal();
 };
+/* Kódování souřadnic do odkazu Mapy.com (parametr rc) */
+function mapyCoords(pts) {
+  const A = '0ABCD2EFGH4IJKLMN6OPQRST8UVWXYZ-1abcd3efgh5ijklmn7opqrst9uvwxyz.';
+  const ser = (d, o) => {
+    if (d >= -1024 && d < 1024) return A[(d + 1024) >> 6] + A[(d + 1024) & 63];
+    if (d >= -32768 && d < 32768) { const v = 0x20000 | (d + 32768); return A[(v >> 12) & 63] + A[(v >> 6) & 63] + A[v & 63]; }
+    const v = 0x30000000 | (o & 0xFFFFFFF);
+    return A[(v >> 24) & 63] + A[(v >> 18) & 63] + A[(v >> 12) & 63] + A[(v >> 6) & 63] + A[v & 63];
+  };
+  let ox = 0, oy = 0, r = '';
+  for (const p of pts) {
+    const x = Math.round((p.lon + 180) * 0x10000000 / 360), y = Math.round((p.lat + 90) * 0x10000000 / 180);
+    r += ser(x - ox, x) + ser(y - oy, y); ox = x; oy = y;
+  }
+  return r;
+}
 
 /* =================== Směrování (OSRM) =================== */
 const OSRM = 'https://router.project-osrm.org';
