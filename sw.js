@@ -1,5 +1,5 @@
 ﻿// Jednoduchý service worker: appka funguje i bez signálu (mapa/trasy potřebují síť).
-const C = 'trasa-v12';
+const C = 'trasa-v13';
 const SHELL = ['./', 'index.html', 'manifest.json', 'icon.svg',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(C).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });

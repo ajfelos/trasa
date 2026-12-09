@@ -68,6 +68,8 @@ nav.tabs button.on{color:var(--accent);border-color:var(--accent);font-weight:60
 .handle{cursor:grab;touch-action:none;font-size:20px}
 .stop.dragging{opacity:.9;box-shadow:0 8px 24px rgba(0,0,0,.25);border-color:var(--accent);position:relative;z-index:3;background:#f4f8ff}
 .stop.dragging .handle{cursor:grabbing}
+.stop.pending{cursor:grab;-webkit-touch-callout:none}
+body.nosel,body.nosel *{user-select:none;-webkit-user-select:none;cursor:grabbing!important}
 .pop{position:fixed;z-index:3000;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.2);padding:4px;min-width:220px}
 .pop button{display:block;width:100%;text-align:left;border:0;background:none;padding:10px 12px;border-radius:7px}
 .pop button:hover{background:#eef4ff}
@@ -234,7 +236,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 12</p>
+    <p class="hint">Verze 13</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -991,6 +993,7 @@ function renderStops() {
 }
 /* Kliknutí na zastávku → zvýraznit na mapě; úpravy přes menu ⋮ */
 $('#stopList').onclick = e => {
+  if (suppressClick) return;
   const b = e.target.closest('button');
   if (b?.dataset.menu) return openStopMenu(b.dataset.menu, b);
   if (b) return;
@@ -1042,15 +1045,38 @@ const closeMenu = () => { menuEl.hidden = true; };
 document.addEventListener('pointerdown', e => { if (!menuEl.hidden && !menuEl.contains(e.target) && !e.target.closest('[data-menu]')) closeMenu(); });
 $('#panel').addEventListener('scroll', closeMenu);
 
-/* Přetahování zastávek za úchyt ⠿ (myš i prst) */
-let dragging = null;
+/* Přetahování zastávek: za úchyt ⠿ hned; myší za celou adresu (po pohybu o pár px);
+   prstem za adresu po dlouhém podržení (~0,4 s), jinak se normálně scrolluje */
+let dragging = null, pressing = null, suppressClick = false;
+const canDrag = li => li && li.classList.contains('pending') && $('#findBox').hidden;
 $('#stopList').addEventListener('pointerdown', e => {
-  const h = e.target.closest('[data-drag]'); if (!h) return;
-  e.preventDefault(); closeMenu();
-  const li = h.closest('.stop'), panel = $('#panel');
-  h.setPointerCapture(e.pointerId);
-  li.classList.add('dragging');
-  dragging = { li, h, y: e.clientY, raf: 0 };
+  if (e.button > 0) return;
+  const h = e.target.closest('[data-drag]'), li = e.target.closest('.stop');
+  if (h) { e.preventDefault(); return startDrag(li, e); }
+  if (!canDrag(li) || e.target.closest('button')) return;
+  pressing = { li, x: e.clientX, y: e.clientY, id: e.pointerId, mouse: e.pointerType === 'mouse', t: 0 };
+  if (pressing.mouse) e.preventDefault();   // ať se při tažení neoznačuje text
+  if (!pressing.mouse) pressing.t = setTimeout(() => { if (pressing) { const p = pressing; pressing = null; navigator.vibrate?.(30); startDrag(p.li, { pointerId: p.id, clientY: p.y }); } }, 400);
+});
+document.addEventListener('pointermove', e => {
+  if (!pressing || e.pointerId !== pressing.id) return;
+  const d = Math.hypot(e.clientX - pressing.x, e.clientY - pressing.y);
+  if (pressing.mouse && d > 6) { const p = pressing; pressing = null; startDrag(p.li, e); }
+  else if (!pressing.mouse && d > 10) { clearTimeout(pressing.t); pressing = null; }   // prst se hýbe → scroll
+});
+const cancelPress = () => { if (pressing) { clearTimeout(pressing.t); pressing = null; } };
+document.addEventListener('pointerup', cancelPress);
+document.addEventListener('pointercancel', cancelPress);
+// během tažení prstem nescrollovat stránku
+document.addEventListener('touchmove', e => { if (dragging) e.preventDefault(); }, { passive: false });
+document.addEventListener('contextmenu', e => { if (dragging || pressing) e.preventDefault(); });
+function startDrag(li, e) {
+  if (!canDrag(li)) return;
+  closeMenu();
+  const panel = $('#panel');
+  try { li.setPointerCapture(e.pointerId); } catch { }
+  li.classList.add('dragging'); document.body.classList.add('nosel');
+  dragging = { li, y: e.clientY, raf: 0 };
   const scroll = () => {
     if (!dragging) return;
     const pr = panel.getBoundingClientRect(), y = dragging.y;
@@ -1059,7 +1085,7 @@ $('#stopList').addEventListener('pointerdown', e => {
     dragging.raf = requestAnimationFrame(scroll);
   };
   dragging.raf = requestAnimationFrame(scroll);
-});
+}
 function moveTo(y) {
   const { li } = dragging, ul = $('#stopList');
   const others = [...ul.querySelectorAll('.stop.pending')].filter(x => x !== li);
@@ -1068,10 +1094,11 @@ function moveTo(y) {
   if (before) { if (li.nextElementSibling !== before) ul.insertBefore(li, before); }
   else { const last = others[others.length - 1]; if (last && last.nextElementSibling !== li) last.after(li); }
 }
-$('#stopList').addEventListener('pointermove', e => { if (dragging) dragging.y = e.clientY; });
+document.addEventListener('pointermove', e => { if (dragging) dragging.y = e.clientY; });
 const endDrag = async () => {
   if (!dragging) return;
-  cancelAnimationFrame(dragging.raf); dragging.li.classList.remove('dragging'); dragging = null;
+  cancelAnimationFrame(dragging.raf); dragging.li.classList.remove('dragging'); document.body.classList.remove('nosel');
+  dragging = null; suppressClick = true; setTimeout(() => suppressClick = false, 50);
   const r = R(), ids = [...$('#stopList').querySelectorAll('.stop.pending')].map(x => x.dataset.id);
   const pend = ids.map(id => r.stops.find(s => s.id === id)).filter(Boolean);
   const old = r.stops.filter(s => s.status === 'pending').map(s => s.id).join();
@@ -1079,8 +1106,8 @@ const endDrag = async () => {
   r.stops = r.stops.filter(s => s.status !== 'pending').concat(pend);
   save(); renderAll(); await rebuild();
 };
-$('#stopList').addEventListener('pointerup', endDrag);
-$('#stopList').addEventListener('pointercancel', endDrag);
+document.addEventListener('pointerup', endDrag);
+document.addEventListener('pointercancel', endDrag);
 async function rebuild() { const r = R(); if (!r.optimized && !r.geometry) return; await buildGeometry(r); save(); renderAll(); }
 
 /* Jízda */
