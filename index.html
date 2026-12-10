@@ -105,6 +105,8 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
 .mic.rec{background:var(--bad);color:#fff}
 .hint{font-size:12px;color:var(--muted)}
 .chk{display:flex;gap:8px;align-items:center;margin:10px 0}
+.foreign{margin-top:8px;border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#fffbea;color:var(--ink);font-size:14px}
+.foreign .chk{margin:6px 0}
 </style>
 </head>
 <body>
@@ -239,7 +241,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 14</p>
+    <p class="hint">Verze 15</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -646,16 +648,34 @@ async function bulkAdd(rows, logEl, force = false) {
   const merged = mergeDuplicates(r); save(); renderAll();
   const msg = `Přidáno ${ok} z ${rows.length}.` + (approxN ? ` ${approxN} jen přibližně (≈).` : "") + (merged ? ` Sloučeno ${merged} stejných adres.` : '') +
     (skipped.length ? ` Vynecháno ${skipped.length} (${excluded().join(', ')}).` : '') +
-    (foreign.length ? ` Mimo můj rajón ${foreign.length}: ${foreign.map(r => r.address).join(' | ')}.` : '') +
+    (foreign.length ? ` Mimo můj rajón ${foreign.length}.` : '') +
     (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
   toast(msg, 6000);
   if (logEl) {
     logEl.textContent = msg;
     if (foreign.length) {
-      const b = document.createElement('button'); b.className = 'btn sm'; b.style.marginTop = '6px';
-      b.textContent = `➕ Přidat i těch ${foreign.length} mimo rajón`;
-      b.onclick = () => bulkAdd(foreign, logEl, true);
-      logEl.append(document.createElement('br'), b);
+      // seznam adres mimo rajón: zaškrtni, které jsou přece jen tvoje
+      const box = document.createElement('div'); box.className = 'foreign';
+      box.innerHTML = `<b>Mimo můj rajón (${foreign.length}) – zaškrtni ty, které jsou tvoje:</b>` +
+        foreign.map((r, i) => `<label class="chk"><input type="checkbox" data-f="${i}"> ${esc(cleanQuery(r.address))}</label>`).join('') +
+        `<div class="row" style="flex-wrap:wrap;gap:6px">
+          <button class="btn sm" data-fa="all">☑ Vybrat vše</button>
+          <button class="btn sm pri" data-fa="add">➕ Přidat vybrané</button>
+          <button class="btn sm ok" data-fa="learn">➕ Přidat a zapamatovat do rajónu</button></div>`;
+      box.onclick = async ev => {
+        const a = ev.target.closest('[data-fa]')?.dataset.fa; if (!a) return;
+        const cbs = [...box.querySelectorAll('[data-f]')];
+        if (a === 'all') { const on = cbs.some(c => !c.checked); cbs.forEach(c => c.checked = on); return; }
+        const sel = cbs.filter(c => c.checked).map(c => foreign[+c.dataset.f]);
+        if (!sel.length) return toast('Nic není zaškrtnuté');
+        if (a === 'learn') {
+          const add = [...new Set(sel.map(r => zoneLine(r.address)).filter(Boolean))];
+          S.settings.zone = [(S.settings.zone || '').trim(), ...add].filter(Boolean).join('\n'); S.settings.zoneOn = true; save();
+          toast(`Do rajónu přidáno: ${add.join(', ')}`, 5000);
+        }
+        await bulkAdd(sel, logEl, true);
+      };
+      logEl.append(box);
     }
   }
   return failed;
@@ -716,18 +736,32 @@ const zNorm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-�
 const zStreet = s => { let t = zNorm(s).replace(/-/g, ' '), p; do { p = t; t = t.replace(/\s*(ev\s*c?\s*)?\d+\s*[a-z]?(\s*\/\s*\d+\s*[a-z]?)?\s*$/, '').replace(/\s+(ev|ev c|c ev|c p|cp)$/, '').trim(); } while (t !== p); return t; };
 const zCity = s => (zNorm(s).replace(/^[-\s]+/, '').split(/[\s-]+/)[0] || '');
 const zEq = (a, b) => a.length === b.length && [...a].every((c, i) => c === b[i] || c === '?' || b[i] === '?');
+/* Rajón se porovnává stejně jako tvůj seradovac_mesto_v2.py:
+   adresa musí ZAČÍNAT názvem ulice/obce; když má řádek i město, musí se to město v adrese někde vyskytovat.
+   Řádek bez města ("Kyselka", "Rašovice") platí pro jakékoli město. '?' (rozbitá diakritika) = libovolný znak. */
+const zKey = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9?]+/g, ' ').trim();
+const zRe = s => s.split('').map(c => c === '?' ? '.' : c.replace(/[.*+^${}()|[\]\\]/g, '\\$&')).join('');
 function parseZone(t) {
-  return String(t || '').split(/\r?\n/).map(l => l.split(/\s*[|;\t]\s*/)).filter(p => p.length >= 2 && zStreet(p[0]))
-    .map(p => ({ st: zStreet(p[0]), ct: zCity(p[p.length - 1]) }));
+  const lines = String(t || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const split = l => { const m = l.match(/^(.*?)\s*[|;\t]\s*(.*)$/) || l.match(/^(.*?)\s{2,}(.*)$/); return m ? [m[1], m[2]] : [l, '']; };
+  const cities = [...new Set(lines.map(split).map(p => p[1]).filter(Boolean))].sort((a, b) => b.length - a.length);
+  return lines.map(l => {
+    let [st, ct] = split(l);
+    if (!ct) { const k = zKey(st); const c = cities.find(c => k.endsWith(' ' + zKey(c))); if (c) { st = st.slice(0, st.length - c.length).trim(); ct = c; } }
+    return { st: zKey(st), ct: zKey(ct) };
+  }).filter(z => z.st).map(z => ({ ...z, re: new RegExp('^' + zRe(z.st) + '(\\s|$)'), cre: z.ct ? new RegExp('(^|\\s)' + zRe(z.ct) + '(\\s|$)') : null }));
 }
 let zoneCache = { src: null, list: [] };
 const zoneList = () => { if (zoneCache.src !== S.settings.zone) zoneCache = { src: S.settings.zone, list: parseZone(S.settings.zone) }; return zoneCache.list; };
-function isMine(text) {   // text: "Ulice číslo, Město" (i se záložkou/čárkami)
-  const parts = String(text).replace(/\t+/g, ',').split(',').map(s => s.trim()).filter(s => s && !/^\d{3}\s?\d{2}$/.test(s));
-  if (parts.length < 2) return false;
-  const ct = zCity(parts[parts.length - 1].replace(/\s*\([^)]*\)$/, ''));
-  const st = zStreet(parts.slice(0, -1).join(' '));
-  return zoneList().some(z => zEq(z.st, st) && zEq(z.ct, ct));
+// "Kotvina 70, Kotvina" → "Kotvina | Kotvina"  (řádek pro rajón: ulice bez čísla | město)
+function zoneLine(text) {
+  const p = cleanQuery(text).split(',').map(s => s.trim()).filter(s => s && !/^\d{3}\s?\d{2}$/.test(s));
+  const st = (p[0] || '').replace(/\s*(ev\.?\s*č?\.?\s*)?\d+\s*[a-z]?(\s*\/\s*\d*\s*[a-z]?)?\s*$/i, '').trim();
+  return st ? st + (p.length > 1 ? ' | ' + p[p.length - 1] : '') : '';
+}
+function isMine(text) {   // text: cokoli jako "Ulice číslo, Město" (záložky, čárky, pomlčky nevadí)
+  const a = zKey(String(text).replace(/\s*\([^)]*\)\s*$/, ''));
+  return zoneList().some(z => z.re.test(a) && (!z.cre || z.cre.test(a)));
 }
 
 /* Města – vynechání (např. Kadaň) */
