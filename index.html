@@ -225,6 +225,9 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <select id="setCountry">
       <option value="CZ">Česko</option><option value="SK">Slovensko</option><option value="">Celý svět</option>
     </select>
+    <label class="f">Klíč API Mapy.com (volitelné – nejpřesnější hledání vesnic a čísel popisných)</label>
+    <input id="setMapyKey" placeholder="vlož klíč z developer.mapy.com" autocomplete="off">
+    <p class="hint" style="margin:4px 0 0">Bez klíče se hledá přes OpenStreetMap, kde některé domy chybí.</p>
     <label class="f">Můj rajón – moje ulice, jedna na řádek: <code>Ulice | Město</code></label>
     <textarea id="setZone" rows="5" class="fi" placeholder="Pražská | Klášterec nad Ohří&#10;Nová Víska | Kadaň"></textarea>
     <div class="row" style="margin-top:6px">
@@ -236,7 +239,7 @@ dialog .df{padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8
     <label class="f">Text SMS příjemci ({eta} = čas příjezdu)</label>
     <textarea id="setSms" rows="2"></textarea>
     <p class="hint">Trasy se počítají přes veřejný server OSRM, adresy hledá Photon/OpenStreetMap. Data zůstávají jen v tomto zařízení.</p>
-    <p class="hint">Verze 13</p>
+    <p class="hint">Verze 14</p>
   </div>
   <div class="df"><button class="btn pri" id="setSave">Uložit</button></div>
 </dialog>
@@ -379,14 +382,34 @@ function placeLabel(p) {
   const sub = [main === city ? '' : city, p.postcode, p.countrycode && p.countrycode !== 'CZ' ? p.countrycode : ''].filter(Boolean).join(', ') + poi;
   return { main, sub, full: [main, sub].filter(Boolean).join(', ') };
 }
-async function geocode(q, limit = 5, fallback = false) {
+/* Úprava zápisu adresy: "Černovice161" → "Černovice 161", "-Malkov" → "Malkov",
+   "Hora Sv. Šebestiána, 61, Hora…" → "Hora Sv. Šebestiána 61, Hora…", "Chomutov 1" → "Chomutov", "Kadaň-Kadaň 1" → "Kadaň" */
+function cleanQuery(q) {
+  let parts = String(q).replace(/\t+/g, ',').split(',').map(p => p.replace(/^[\s\-–]+|[\s\-–]+$/g, '').replace(/\s+/g, ' ')).filter(Boolean);
+  parts = parts.map(p => p.replace(/([A-Za-zÀ-ž.])(\d)/g, (m, a, d) => a === '.' ? m : a + ' ' + d));
+  const out = [];
+  for (const p of parts) { if (/^\d+[a-z]?(\s*\/\s*\d+[a-z]?)?$/i.test(p) && out.length) out[out.length - 1] += ' ' + p; else out.push(p); }
+  if (out.length > 1) {
+    let c = out[out.length - 1].replace(/\s+\d{1,2}$/, '');
+    const m = c.match(/^(.+?)\s*-\s*(.+)$/); if (m && zNorm(m[1]) === zNorm(m[2])) c = m[1];
+    out[out.length - 1] = c;
+  }
+  return out.join(', ');
+}
+const qCity = q => { const p = String(q).split(',').map(s => s.trim()).filter(s => s && !/^\d{3}\s?\d{2}$/.test(s)); return p.length > 1 ? p[p.length - 1] : ''; };
+// sedí město výsledku s městem v dotazu? (porovnává první slovo bez diakritiky)
+function cityOk(q, names) {
+  const c = zCity(qCity(q)); if (!c) return true;
+  return names.filter(Boolean).some(n => zCity(n) === c || zNorm(n).split(/[\s-]+/).includes(c));
+}
+const withTimeout = (url, ms, opt = {}) => { const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms); return fetch(url, { ...opt, signal: ac.signal }).finally(() => clearTimeout(t)); };
+
+async function photon(q, limit) {
   const c = myPos || mapCenter();
-  const u = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit + 10}&lat=${c.lat}&lon=${c.lon}`;
-  const j = await (await fetch(u)).json();
+  const j = await (await withTimeout(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit + 10}&lat=${c.lat}&lon=${c.lon}`, 6000)).json();
   let f = j.features || [];
   const cc = S.settings.country;
   if (cc) { const inC = f.filter(x => x.properties.countrycode === cc); if (inC.length) f = inC; }
-  // přednost výsledkům, jejichž město/PSČ/číslo domu sedí s tím, co bylo napsáno
   const nq = ' ' + addrKey(q) + ' ', nqz = q.replace(/\s/g, '');
   const score = p => {
     let s = 0;
@@ -398,12 +421,63 @@ async function geocode(q, limit = 5, fallback = false) {
     return s;
   };
   f = f.map((x, i) => ({ x, i, s: score(x.properties) })).sort((a, b) => b.s - a.s || a.i - b.i).map(o => o.x);
-  let res = f.slice(0, limit).map(x => { const l = placeLabel(x.properties); return { lat: x.geometry.coordinates[1], lon: x.geometry.coordinates[0], label: l.full, main: l.main, sub: l.sub, exact: exactNum(q, x.properties.housenumber) }; });
-  // číslo domu nesedí přesně (např. našlo "ev 58" místo č.p. 58) → zkusit i Nominatim
-  if (fallback && queryNums(q).length && !(res[0] && res[0].exact)) {
-    try { const n = await nominatim(q); if (n) res = [n, ...res.filter(r => r.label !== n.label)].slice(0, limit); } catch { }
+  return f.slice(0, limit).map(x => {
+    const p = x.properties, l = placeLabel(p);
+    return { lat: x.geometry.coordinates[1], lon: x.geometry.coordinates[0], label: l.full, main: l.main, sub: l.sub,
+      exact: exactNum(q, p.housenumber), cityOk: cityOk(q, [p.city, p.town, p.village, p.district, p.locality, p.name, p.county]) };
+  });
+}
+/* Mapy.com REST API (volitelné, s vlastním klíčem) – nejlepší pro české vesnice a čísla popisná */
+async function mapyGeocode(q, limit = 5, suggest = false) {
+  const key = (S.settings.mapyKey || '').trim(); if (!key) return [];
+  const ep = suggest ? 'suggest' : 'geocode';
+  const types = ['regional.address', 'regional.street', 'regional.municipality_part', 'regional.municipality'].map(t => '&type=' + t).join('');
+  const r = await withTimeout(`https://api.mapy.com/v1/${ep}?query=${encodeURIComponent(q)}&lang=cs&limit=${limit}${types}&apikey=${encodeURIComponent(key)}`, 6000);
+  if (!r.ok) throw new Error('Mapy API ' + r.status);
+  const j = await r.json();
+  return (j.items || []).map(it => {
+    const rs = it.regionalStructure || [], muni = (rs.find(x => x.type === 'regional.municipality') || {}).name || '';
+    const sub = [muni !== it.name ? muni : '', it.zip].filter(Boolean).join(', ');
+    return { lat: it.position.lat, lon: it.position.lon, main: it.name, sub, label: [it.name, sub].filter(Boolean).join(', '),
+      exact: it.type === 'regional.address', cityOk: cityOk(q, rs.map(x => x.name)) };
+  });
+}
+// Hledání pro našeptávač (rychlé): Mapy.com API, jinak Photon
+async function geocode(q, limit = 5) {
+  if (S.settings.mapyKey) { try { const m = await mapyGeocode(q, limit, true); if (m.length) return m; } catch { } }
+  return photon(q, limit);
+}
+let photonDownUntil = 0;
+// střed oblasti, kde jezdím: medián zastávek aktuální trasy (jinak start trasy / poloha)
+function refPoint() {
+  const r = R(), pts = r.stops.length ? r.stops : [r.start.place, myPos].filter(Boolean);
+  if (!pts.length) return null;
+  const med = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+  return { lat: med(pts.map(p => p.lat)), lon: med(pts.map(p => p.lon)) };
+}
+// Důkladné hledání jedné adresy (vkládání seznamu): víc zdrojů, ověří číslo domu i obec
+async function geocodeBest(raw) {
+  const q = cleanQuery(raw), hasNum = queryNums(q).length > 0, approx = [];
+  const good = r => r && r.cityOk && (!hasNum || r.exact);
+  const near = r => { const c = refPoint(); return !c || hav(c, r) < 80000; };   // ne dál než 80 km od ostatních zastávek
+  const tryList = list => { for (const r of list || []) { if (!near(r)) continue; if (good(r)) return r; if (r.cityOk) approx.push(r); } return null; };
+  let hit;
+  if (S.settings.mapyKey) { try { if (hit = tryList(await mapyGeocode(q, 3))) return hit; } catch { } }
+  if (Date.now() > photonDownUntil) {   // Photon může být mimo provoz → 5 min ho přeskakovat
+    try { if (hit = tryList(await photon(q, 3))) return hit; } catch { photonDownUntil = Date.now() + 300000; }
   }
-  return res;
+  try { if (hit = tryList(await nominatim({ q }, q))) return hit; } catch { }
+  const city = qCity(q), street = city ? q.slice(0, q.lastIndexOf(',')).trim() : '';
+  if (city && street) {
+    try { if (hit = tryList(await nominatim({ street, city }, q))) return hit; } catch { }
+    // vesnice bez ulic: "Výsluní 104, Výsluní" → hledat "Výsluní 104"
+    if (zCity(street) === zCity(city)) { try { if (hit = tryList(await nominatim({ q: street }, q))) return hit; } catch { } }
+  }
+  if (approx.length) return { ...approx[0], approx: true };
+  if (city) {   // aspoň obec
+    try { const r = (await nominatim({ q: city, featureType: 'settlement' }, q)).find(x => x.cityOk); if (r) return { ...r, approx: true }; } catch { }
+  }
+  return null;
 }
 const queryNums = q => (String(q).replace(/\b\d{3}\s?\d{2}\b/g, ' ').match(/\d+(\/\d+)?[a-z]?/gi) || []).map(s => s.toLowerCase());
 function exactNum(q, hn) {
@@ -414,16 +488,18 @@ function exactNum(q, hn) {
   return queryNums(q).some(n => parts.includes(n));
 }
 let lastNomi = 0;
-async function nominatim(q) {
+async function nominatim(params, q) {
   const wait = lastNomi + 1100 - Date.now(); if (wait > 0) await sleep(wait); lastNomi = Date.now();
   const cc = S.settings.country ? '&countrycodes=' + S.settings.country.toLowerCase() : '';
-  const j = await (await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=3&accept-language=cs${cc}&q=${encodeURIComponent(q)}`)).json();
-  const hit = j.find(x => x.address && exactNum(q, x.address.house_number));
-  if (!hit) return null;
-  const a = hit.address, city = a.city || a.town || a.village || a.municipality || '';
-  const street = a.road || a.neighbourhood || a.suburb || a.quarter || a.hamlet || a.village || city;
-  const main = street + ' ' + a.house_number, sub = [city, a.postcode].filter(Boolean).join(', ');
-  return { lat: +hit.lat, lon: +hit.lon, label: main + ', ' + sub, main, sub, exact: true };
+  const ps = Object.entries(params).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
+  const j = await (await withTimeout(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=3&accept-language=cs${cc}&${ps}`, 8000)).json();
+  return j.map(x => {
+    const a = x.address || {}, city = a.city || a.town || a.village || a.municipality || a.hamlet || '';
+    const street = (a.road && !/^\d+$/.test(a.road) ? a.road : "") || a.neighbourhood || a.suburb || a.quarter || a.hamlet || a.isolated_dwelling || a.village || a.town || a.municipality || city || (x.display_name || "").split(",").map(s => s.trim()).find(s => s && !/^\d/.test(s)) || "";
+    const main = [street, a.house_number].filter(Boolean).join(' ') || x.name || city, sub = [main === city ? '' : city, a.postcode].filter(Boolean).join(', ');
+    return { lat: +x.lat, lon: +x.lon, main, sub, label: [main, sub].filter(Boolean).join(', '),
+      exact: exactNum(q, a.house_number), cityOk: cityOk(q, [a.city, a.town, a.village, a.municipality, a.hamlet, a.suburb, a.neighbourhood, a.isolated_dwelling, a.county, ...(x.display_name || "").split(",")]) };
+  });
 }
 async function reverse(lat, lon) {
   try {
@@ -450,7 +526,13 @@ function attachAutocomplete(input, box, onPick) {
     }, 280);
   });
   input.addEventListener('keydown', e => {
-    if (box.hidden) { if (e.key === 'Enter') input.dispatchEvent(new Event('input')); return; }
+    if (box.hidden) {   // Enter bez návrhů → důkladné hledání (funguje i při výpadku našeptávače)
+      if (e.key === 'Enter' && input.value.trim().length > 2) {
+        e.preventDefault(); const v = input.value; toast('Hledám…');
+        geocodeBest(v).then(g => g ? onPick(g) : toast('Adresu „' + v + '“ se nepodařilo najít', 4000));
+      }
+      return;
+    }
     if (e.key === 'ArrowDown') { hl = Math.min(items.length - 1, hl + 1); render(); e.preventDefault(); }
     else if (e.key === 'ArrowUp') { hl = Math.max(0, hl - 1); render(); e.preventDefault(); }
     else if (e.key === 'Enter') { const it = items[hl < 0 ? 0 : hl]; if (it) { onPick(it); close(); } e.preventDefault(); }
@@ -538,7 +620,7 @@ $('#bulkGo').onclick = async () => {
   $('#bulkText').value = '';
 };
 async function bulkAdd(rows, logEl, force = false) {
-  const failed = [], skipped = [], foreign = []; let ok = 0;
+  const failed = [], skipped = [], foreign = []; let ok = 0, approxN = 0;
   const zoneOn = !force && S.settings.zoneOn && zoneList().length;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -546,14 +628,15 @@ async function bulkAdd(rows, logEl, force = false) {
     const rawMine = zoneOn && isMine(row.address);
     if (logEl) logEl.textContent = `Hledám ${i + 1}/${rows.length}: ${row.address}`; else busy(true, `Hledám adresy ${i + 1}/${rows.length}…`);
     try {
-      const [g] = await geocode(row.address, 1, true);
+      const g = await geocodeBest(row.address);
       if (g && !force && excluded().length && isExcludedText(cityOf(g.label))) skipped.push(row.address);
       else if (g && zoneOn && !rawMine && !isMine(g.label.replace(/\s*\([^)]*\)$/, ''))) foreign.push(row);
       else if (g) {
         const { address, ...rest } = row;
-        R().stops.push(Object.assign({ id: uid(), lat: g.lat, lon: g.lon, address: g.label, name: '', phone: '', pkg: '', count: 1, loc: '',
+        // přibližná poloha (jen ulice/obec) → nechat adresu tak, jak byla napsaná
+        R().stops.push(Object.assign({ id: uid(), lat: g.lat, lon: g.lon, address: g.approx ? cleanQuery(address) : g.label, approx: !!g.approx, name: '', phone: '', pkg: '', count: 1, loc: '',
           note: '', prio: 'normal', from: '', to: '', dur: '', status: 'pending', reason: '', doneAt: null, original: address }, rest));
-        ok++;
+        ok++; if (g.approx) approxN++;
       } else failed.push(row.address);
     } catch { failed.push(row.address); }
     await sleep(250);
@@ -561,7 +644,7 @@ async function bulkAdd(rows, logEl, force = false) {
   busy(false);
   const r = R(); r.optimized = false; r.geometry = null;
   const merged = mergeDuplicates(r); save(); renderAll();
-  const msg = `Přidáno ${ok} z ${rows.length}.` + (merged ? ` Sloučeno ${merged} stejných adres.` : '') +
+  const msg = `Přidáno ${ok} z ${rows.length}.` + (approxN ? ` ${approxN} jen přibližně (≈).` : "") + (merged ? ` Sloučeno ${merged} stejných adres.` : '') +
     (skipped.length ? ` Vynecháno ${skipped.length} (${excluded().join(', ')}).` : '') +
     (foreign.length ? ` Mimo můj rajón ${foreign.length}: ${foreign.map(r => r.address).join(' | ')}.` : '') +
     (failed.length ? ' Nenalezeno: ' + failed.join(' | ') : '');
@@ -976,6 +1059,7 @@ function renderStops() {
     const tags = [
       s.prio === 'first' ? '<span class="tag first">urgentní</span>' : '', s.prio === 'last' ? '<span class="tag last">na konec</span>' : '',
       s.from || s.to ? `<span class="tag">${s.from || '…'}–${s.to || '…'}</span>` : '', e?.late ? '<span class="tag late">pozdě</span>' : '',
+      s.approx ? `<span class="tag late" title="Našla se jen ulice nebo obec, ne přesný dům">≈ přibližně</span>` : "",
       s.pkg ? `<span class="tag pkg">📦 ${esc(s.pkg)}${s.count > 1 ? ' ×' + s.count : ''}</span>` : (s.count > 1 ? `<span class="tag pkg">📦 ×${s.count}</span>` : ''),
       s.loc ? `<span class="tag">🚚 ${esc(s.loc)}</span>` : ''
     ].join('');
@@ -1226,8 +1310,8 @@ $('#zoneInput').onchange = async e => {
   let t = await f.text(); if (t.includes('�')) t = new TextDecoder('windows-1250').decode(await f.arrayBuffer());
   $('#setZone').value = t.trim(); zoneCountTxt(t); $('#setZoneOn').checked = true; toast('Načteno – nezapomeň Uložit');
 };
-$('#btnSettings').onclick = () => { $('#setZone').value = S.settings.zone || ''; $('#setZoneOn').checked = !!S.settings.zoneOn; zoneCountTxt($('#setZone').value); $('#setNav').value = S.settings.nav; $('#setDur').value = S.settings.dur; $('#setCountry').value = S.settings.country; $('#setSms').value = S.settings.sms; $('#dlgSettings').showModal(); };
-$('#setSave').onclick = () => { Object.assign(S.settings, { zone: $('#setZone').value.trim(), zoneOn: $('#setZoneOn').checked && !!parseZone($('#setZone').value).length, nav: $('#setNav').value, dur: +$('#setDur').value || 0, country: $('#setCountry').value, sms: $('#setSms').value }); R().optimized = false; save(); $('#dlgSettings').close(); renderAll(); };
+$('#btnSettings').onclick = () => { $('#setMapyKey').value = S.settings.mapyKey || ''; $('#setZone').value = S.settings.zone || ''; $('#setZoneOn').checked = !!S.settings.zoneOn; zoneCountTxt($('#setZone').value); $('#setNav').value = S.settings.nav; $('#setDur').value = S.settings.dur; $('#setCountry').value = S.settings.country; $('#setSms').value = S.settings.sms; $('#dlgSettings').showModal(); };
+$('#setSave').onclick = () => { Object.assign(S.settings, { mapyKey: $('#setMapyKey').value.trim(), zone: $('#setZone').value.trim(), zoneOn: $('#setZoneOn').checked && !!parseZone($('#setZone').value).length, nav: $('#setNav').value, dur: +$('#setDur').value || 0, country: $('#setCountry').value, sms: $('#setSms').value }); R().optimized = false; save(); $('#dlgSettings').close(); renderAll(); };
 
 /* Záložky */
 function switchTab(t) {
